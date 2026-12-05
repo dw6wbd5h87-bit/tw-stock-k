@@ -36,6 +36,14 @@ svg{width:100%;height:auto;display:block}
 #lim tr.base td{background:#fff8e1;font-weight:600}
 #lim .sum{margin:8px 0;font-size:13px;color:#444;white-space:normal}
 #lim tbody tr[data-c],#lim tr[data-c]{cursor:pointer}
+#mrg{overflow-x:auto;margin-top:10px}
+#mrg table{border-collapse:collapse;background:#fff;font-size:14px;min-width:560px}
+#mrg th,#mrg td{border:1px solid #e3e3e3;padding:6px 10px;text-align:right;white-space:nowrap}
+#mrg th{background:#f0f1f4;cursor:pointer;user-select:none}
+#mrg td.l,#mrg th.l{text-align:left}
+#mrg tr.base td{background:#fff8e1;font-weight:600}
+#mrg .sum{margin:8px 0;font-size:13px;color:#444;white-space:normal}
+#mrg tbody tr[data-c],#mrg tr[data-c]{cursor:pointer}
 </style>
 </head>
 <body>
@@ -45,6 +53,7 @@ svg{width:100%;height:auto;display:block}
   <datalist id="dl"></datalist>
   <button id="go" disabled>查詢</button>
   <button id="scan" disabled>找出獨強漲停股</button>
+  <button id="mtop" disabled>當日券差前10名</button>
 </div>
 <div id="tags"></div>
 <div id="assign" class="bar" style="display:none;margin-top:8px">
@@ -60,6 +69,7 @@ svg{width:100%;height:auto;display:block}
 <div id="src" class="note">載入全市場股票清單中…</div>
 <div id="status" class="note"></div>
 <div id="lim"></div>
+<div id="mrg"></div>
 <div id="tbl"></div>
 <div id="grid"></div>
 <button id="more">載入更多</button>
@@ -332,6 +342,49 @@ async function fetchMargin(code,dateIso){   // 融資融券（FinMind，單位�
   if(isNaN(sb)||isNaN(sy)) return null;
   return {diff:sb-sy, ratio:mb>0?sb/mb*100:null};
 }
+let MG_BAD="";
+async function fetchMarginAll(){   // 最近一個有融資融券資料的交易日：全市場
+  for(let i=0;i<9;i++){
+    const d=new Date(); d.setDate(d.getDate()-i); if(d.getDay()===0||d.getDay()===6) continue;
+    const iso=d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate()), ymd=iso.replace(/-/g,"");
+    if(!MG_BAD){   // 1) FinMind：單次請求含上市＋上櫃
+      try{ const j=await getJson(`https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockMarginPurchaseShortSale&start_date=${iso}&end_date=${iso}`);
+        if(j.data&&j.data.length>500){
+          const rows=j.data.map(r=>({c:String(r.stock_id),sb:Number(r.ShortSaleTodayBalance),sy:Number(r.ShortSaleYesterdayBalance),mb:Number(r.MarginPurchaseTodayBalance),name:""}));
+          return {date:iso,rows,src:"FinMind（上市＋上櫃）"}; }
+        if(j.data&&j.data.length===0){ await sleep(300); continue; }
+        MG_BAD=j.msg||"回傳資料不完整";
+      }catch(e){ MG_BAD=String(e.message||e); }
+    }
+    try{   // 2) 證交所融資融券彙總：僅上市
+      const j=await getJson(`https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?date=${ymd}&selectType=STOCK&response=json`);
+      const t=(j.tables||[]).find(t=>t.fields&&t.fields.filter(x=>x==="今日餘額").length===2);
+      if(t&&t.data&&t.data.length>300){
+        const at=n=>t.fields.reduce((a,x,k)=>x===n?a.concat(k):a,[]);   // 欄名重複：第 1 個是融資、第 2 個是融券
+        const [mT,sT]=at("今日餘額"), [,sY]=at("前日餘額");
+        const rows=t.data.map(r=>({c:String(r[0]).trim(),sb:num(r[sT]),sy:num(r[sY]),mb:num(r[mT]),name:String(r[1]).trim()}));
+        return {date:iso,rows,src:"證交所（僅上市，上櫃無資料）"}; }
+    }catch(e){}
+    await sleep(300);
+  }
+  return null;
+}
+async function runMarginTop(){
+  $("mtop").disabled=true; $("status").textContent="抓取最近交易日全市場融資融券…";
+  try{
+    const day=await fetchMarginAll();
+    if(!day){ $("mrg").innerHTML=""; $("status").textContent="抓不到融資融券資料（"+(MG_BAD||"證交所也沒有資料")+"）。"; return; }
+    const top=day.rows.filter(r=>XL_SET.has(r.c)&&!isNaN(r.sb)&&!isNaN(r.sy))
+      .map(r=>({...r,diff:r.sb-r.sy,ratio:r.mb>0?r.sb/r.mb*100:null})).sort((a,b)=>b.diff-a.diff).slice(0,10);
+    const n=x=>Math.round(x).toLocaleString();
+    $("mrg").innerHTML=`<div class="sum"><b>券差前 10 名｜資料日 ${day.date}</b>（來源：${day.src}）｜券差＝融券今日餘額 − 前一日餘額（張），由大到小排序；只統計你的分類表內的個股，不含 ETF。點列可查看該股與同族群。`
+      +(day.src.includes("僅上市")?`<br>⚠ 目前只取得上市股票資料，上櫃股票沒有納入排名。`:"")+`</div>`
+      +`<table><tr><th>排名</th><th class="l">代號</th><th class="l">名稱</th><th class="l">細產業</th><th>券差（張）</th><th>融券餘額（張）</th><th>融資餘額（張）</th><th>券資比</th></tr>`
+      +top.map((r,i)=>`<tr data-c="${r.c}"><td>${i+1}</td><td class="l">${r.c}</td><td class="l">${STOCKS[r.c]?STOCKS[r.c].name:r.name}</td><td class="l">${STOCKS[r.c]&&STOCKS[r.c].sub||"—"}</td><td>${r.diff>0?"+":""}${n(r.diff)}</td><td>${n(r.sb)}</td><td>${n(r.mb)}</td><td>${r.ratio===null?"—":r.ratio.toFixed(2)+"%"}</td></tr>`).join("")+`</table>`;
+    $("status").textContent=`券差排行完成（資料日 ${day.date}）。`;
+  }catch(e){ $("status").textContent="券差排行失敗："+(e.message||e); }
+  $("mtop").disabled=false;
+}
 async function runScan(){
   $("scan").disabled=true; $("status").textContent="抓取最近交易日全市場收盤行情…";
   try{
@@ -451,6 +504,9 @@ function search(){
 $("go").onclick=search;
 $("corr").onclick=runCorr;
 $("scan").onclick=runScan;
+$("mtop").onclick=runMarginTop;
+$("mrg").addEventListener("click",e=>{ const tr=e.target.closest&&e.target.closest("tr"); const c=tr&&tr.dataset.c; if(!c) return;
+  $("q").value=c; search(); if($("tags").scrollIntoView) $("tags").scrollIntoView({behavior:"smooth"}); });
 $("lim").addEventListener("click",e=>{ const tr=e.target.closest&&e.target.closest("tr"); const c=tr&&tr.dataset.c; if(!c) return;
   $("q").value=c; search(); if($("tags").scrollIntoView) $("tags").scrollIntoView({behavior:"smooth"}); });
 $("asgSel").innerHTML=XL_SUBS.map(x=>`<option>${x}</option>`).join("");
@@ -477,7 +533,7 @@ $("more").onclick=()=>{ cur.shown+=BATCH; render(); };
   const noL = !Object.values(STOCKS).some(s=>s.mkt==="L");
   $("src").textContent=`已載入 ${Object.keys(STOCKS).length} 檔股票。${SRC}` + (noL?" ⚠ 上市清單沒載入成功，上市個股的 K 線改走 FinMind，市值排序可能不完整。":"");
   $("status").textContent="名單已就緒，請輸入代號或名稱查詢。";
-  $("q").disabled=false; $("go").disabled=false; $("scan").disabled=false; $("q").placeholder="代號或名稱，例如 2330 / 台積電"; $("q").focus();
+  $("q").disabled=false; $("go").disabled=false; $("scan").disabled=false; $("mtop").disabled=false; $("q").placeholder="代號或名稱，例如 2330 / 台積電"; $("q").focus();
 })();
 </script>
 </body>
